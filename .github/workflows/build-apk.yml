@@ -120,6 +120,7 @@ jobs:
               implementation("androidx.core:core-ktx:1.15.0")
               implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
               implementation("androidx.lifecycle:lifecycle-service:2.8.7")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
               implementation("androidx.activity:activity-compose:1.9.3")
               implementation("androidx.savedstate:savedstate-ktx:1.2.1")
 
@@ -309,15 +310,27 @@ jobs:
               }
 
               private fun startOverlayService(resultCode: Int, data: Intent) {
-                  val serviceIntent = Intent(this, FloatingOverlayService::class.java).apply {
-                      action = FloatingOverlayService.ACTION_START
-                      putExtra(FloatingOverlayService.EXTRA_RESULT_CODE, resultCode)
-                      putExtra(FloatingOverlayService.EXTRA_RESULT_DATA, data)
-                      putExtra(FloatingOverlayService.EXTRA_DIRECTION, readingDirection.name)
+                  try {
+                      val serviceIntent = Intent(this, FloatingOverlayService::class.java).apply {
+                          action = FloatingOverlayService.ACTION_START
+                          putExtra(FloatingOverlayService.EXTRA_RESULT_CODE, resultCode)
+                          putExtra(FloatingOverlayService.EXTRA_RESULT_DATA, data)
+                          putExtra(FloatingOverlayService.EXTRA_DIRECTION, readingDirection.name)
+                      }
+                      ContextCompat.startForegroundService(this, serviceIntent)
+                      android.widget.Toast.makeText(
+                          this,
+                          "MangaLens ready — switch to Chrome and tap the edge bubble",
+                          android.widget.Toast.LENGTH_SHORT
+                      ).show()
+                  } catch (e: Exception) {
+                      hasCapturePermission = false
+                      android.widget.Toast.makeText(
+                          this,
+                          "Could not start overlay: ${e.javaClass.simpleName}: ${e.message}",
+                          android.widget.Toast.LENGTH_LONG
+                      ).show()
                   }
-                  ContextCompat.startForegroundService(this, serviceIntent)
-                  // Return user straight to their previous app (e.g. Chrome)
-                  moveTaskToBack(true)
               }
 
               private fun stopOverlayService() {
@@ -390,10 +403,11 @@ jobs:
                   val image = InputImage.fromBitmap(bitmap, 0)
                   val visionText = recognizer.process(image).await()
 
-                  // 1. Collect raw text line boxes, filtering tiny artifacts & browser chrome chrome text
+                  // 1. Collect raw text line boxes, filtering tiny artifacts & Chrome URL/nav bars
                   val lineBoxes = mutableListOf<RawLine>()
                   val minArea = (bitmap.width * bitmap.height) * 0.00018f
-                  val topChromeCutoff = bitmap.height * 0.06f
+                  val topChromeCutoff = bitmap.height * 0.085f
+                  val bottomNavCutoff = bitmap.height * 0.955f
 
                   for (block in visionText.textBlocks) {
                       for (line in block.lines) {
@@ -401,6 +415,7 @@ jobs:
                           val clean = line.text.trim()
                           if (clean.length < 2) continue
                           if (box.bottom < topChromeCutoff) continue
+                          if (box.top > bottomNavCutoff) continue
 
                           val rect = RectF(box)
                           if (rect.width() * rect.height() < minArea) continue
@@ -451,62 +466,126 @@ jobs:
                       }
                   }
 
-                  // 3. Merge clustered lines into padded SpeechBubble bounds
+                  // 3. Merge clustered lines into both tight bounds (for XY-cut gutters) & padded zoom bounds
                   val clusters = lineBoxes.indices.groupBy { find(it) }
-                  val padX = bitmap.width * 0.022f
-                  val padY = bitmap.height * 0.015f
+                  val padX = bitmap.width * 0.020f
+                  val padY = bitmap.height * 0.014f
 
-                  val rawBubbles = clusters.values.map { indices ->
+                  val rawItems = clusters.values.map { indices ->
                       val sortedLines = indices.map { lineBoxes[it] }.sortedBy { it.rect.top }
-                      val merged = RectF(sortedLines.first().rect)
-                      sortedLines.drop(1).forEach { merged.union(it.rect) }
+                      val tight = RectF(sortedLines.first().rect)
+                      sortedLines.drop(1).forEach { tight.union(it.rect) }
 
-                      merged.inset(-padX, -padY)
-                      merged.left = merged.left.coerceAtLeast(0f)
-                      merged.top = merged.top.coerceAtLeast(0f)
-                      merged.right = merged.right.coerceAtMost(bitmap.width.toFloat())
-                      merged.bottom = merged.bottom.coerceAtMost(bitmap.height.toFloat())
+                      val padded = RectF(tight)
+                      padded.inset(-padX, -padY)
+                      padded.left = padded.left.coerceAtLeast(0f)
+                      padded.top = padded.top.coerceAtLeast(0f)
+                      padded.right = padded.right.coerceAtMost(bitmap.width.toFloat())
+                      padded.bottom = padded.bottom.coerceAtMost(bitmap.height.toFloat())
 
-                      SpeechBubble(
-                          id = 0,
-                          bounds = merged,
-                          text = sortedLines.joinToString(" ") { it.text },
-                          lineCount = sortedLines.size
+                      ClusterItem(
+                          tightBounds = tight,
+                          bubble = SpeechBubble(
+                              id = 0,
+                              bounds = padded,
+                              text = sortedLines.joinToString(" ") { it.text },
+                              lineCount = sortedLines.size
+                          )
                       )
                   }
 
-                  // 4. Sort into horizontal reading bands (Top-to-Bottom, then RTL or LTR)
-                  return sortByReadingOrder(rawBubbles, bitmap.height.toFloat(), direction)
+                  // 4. Sort using recursive XY-cut panel reading order (Top-to-Bottom, then RTL or LTR columns)
+                  val ordered = sortByXYCut(
+                      items = rawItems,
+                      minGapX = bitmap.width * 0.006f,
+                      minGapY = bitmap.height * 0.006f,
+                      direction = direction
+                  )
+                  return ordered.mapIndexed { index, item ->
+                      item.bubble.copy(id = index + 1)
+                  }
               }
 
-              private fun sortByReadingOrder(
-                  bubbles: List<SpeechBubble>,
-                  pageHeight: Float,
+              /**
+               * Recursive XY-cut ordering matches real manga layouts:
+               * - Clean horizontal gutters split the page into panel rows (Top-to-Bottom).
+               * - Within a row, clean vertical gutters split side-by-side panels into columns
+               *   (read COMPLETELY top-to-bottom on the right panel before moving to the left panel).
+               */
+              private fun sortByXYCut(
+                  items: List<ClusterItem>,
+                  minGapX: Float,
+                  minGapY: Float,
                   direction: ReadingDirection
-              ): List<SpeechBubble> {
-                  val rowTolerance = pageHeight * 0.14f
-                  val rows = mutableListOf<MutableList<SpeechBubble>>()
+              ): List<ClusterItem> {
+                  if (items.size <= 1) return items
 
-                  for (bubble in bubbles.sortedBy { it.bounds.centerY() }) {
-                      val match = rows.firstOrNull { row ->
-                          val avgY = row.map { it.bounds.centerY() }.average().toFloat()
-                          abs(bubble.bounds.centerY() - avgY) <= rowTolerance
+                  // Try horizontal cut first (Top-to-Bottom panel rows)
+                  val rowGroups = splitAlongAxis(items, horizontal = false, minGap = minGapY)
+                  if (rowGroups.size >= 2) {
+                      return rowGroups.flatMap { group ->
+                          sortByXYCut(group, minGapX, minGapY, direction)
                       }
-                      if (match != null) {
-                          match.add(bubble)
+                  }
+
+                  // Otherwise try vertical cut (Right-to-Left columns for manga, Left-to-Right for manhwa)
+                  val colGroups = splitAlongAxis(items, horizontal = true, minGap = minGapX)
+                  if (colGroups.size >= 2) {
+                      val orderedCols = if (direction == ReadingDirection.RTL) {
+                          colGroups.reversed()
                       } else {
-                          rows.add(mutableListOf(bubble))
+                          colGroups
+                      }
+                      return orderedCols.flatMap { group ->
+                          sortByXYCut(group, minGapX, minGapY, direction)
                       }
                   }
 
-                  return rows.flatMap { row ->
-                      when (direction) {
-                          ReadingDirection.RTL -> row.sortedByDescending { it.bounds.centerX() }
-                          ReadingDirection.LTR -> row.sortedBy { it.bounds.centerX() }
+                  // Fallback for overlapping bubbles inside one panel
+                  return items.sortedWith { a, b ->
+                      val ra = a.tightBounds
+                      val rb = b.tightBounds
+                      val dy = ra.centerY() - rb.centerY()
+                      val vertThreshold = min(ra.height(), rb.height()) * 0.7f
+                      if (abs(dy) > vertThreshold) {
+                          dy.compareTo(0f)
+                      } else if (direction == ReadingDirection.RTL) {
+                          rb.centerX().compareTo(ra.centerX())
+                      } else {
+                          ra.centerX().compareTo(rb.centerX())
                       }
-                  }.mapIndexed { index, bubble ->
-                      bubble.copy(id = index + 1)
                   }
+              }
+
+              private fun splitAlongAxis(
+                  items: List<ClusterItem>,
+                  horizontal: Boolean,
+                  minGap: Float
+              ): List<List<ClusterItem>> {
+                  val sorted = items.sortedBy {
+                      if (horizontal) it.tightBounds.left else it.tightBounds.top
+                  }
+                  val groups = mutableListOf<MutableList<ClusterItem>>()
+                  var current = mutableListOf<ClusterItem>()
+                  var currentEnd = Float.NEGATIVE_INFINITY
+
+                  for (item in sorted) {
+                      val start = if (horizontal) item.tightBounds.left else item.tightBounds.top
+                      val end = if (horizontal) item.tightBounds.right else item.tightBounds.bottom
+                      if (current.isEmpty()) {
+                          current.add(item)
+                          currentEnd = end
+                      } else if (start > currentEnd + minGap) {
+                          groups.add(current)
+                          current = mutableListOf(item)
+                          currentEnd = end
+                      } else {
+                          current.add(item)
+                          currentEnd = max(currentEnd, end)
+                      }
+                  }
+                  if (current.isNotEmpty()) groups.add(current)
+                  return groups
               }
 
               fun close() {
@@ -514,6 +593,7 @@ jobs:
               }
 
               private data class RawLine(val rect: RectF, val text: String)
+              private data class ClusterItem(val tightBounds: RectF, val bubble: SpeechBubble)
           }
           __MANGALENS_EOF__
 
@@ -613,13 +693,16 @@ jobs:
                   try {
                       val plane = frame.planes[0]
                       val buffer = plane.buffer
+                      buffer.rewind()
                       val pixelStride = plane.pixelStride
                       val rowStride = plane.rowStride
-                      val rowPadding = rowStride - pixelStride * screenWidth
+                      val width = frame.width
+                      val height = frame.height
+                      val rowPadding = rowStride - pixelStride * width
 
                       val paddedBitmap = Bitmap.createBitmap(
-                          screenWidth + rowPadding / pixelStride,
-                          screenHeight,
+                          width + rowPadding / pixelStride,
+                          height,
                           Bitmap.Config.ARGB_8888
                       )
                       paddedBitmap.copyPixelsFromBuffer(buffer)
@@ -627,7 +710,7 @@ jobs:
                       return@withContext if (rowPadding == 0) {
                           paddedBitmap
                       } else {
-                          val cropped = Bitmap.createBitmap(paddedBitmap, 0, 0, screenWidth, screenHeight)
+                          val cropped = Bitmap.createBitmap(paddedBitmap, 0, 0, width, height)
                           paddedBitmap.recycle()
                           cropped
                       }
@@ -670,22 +753,28 @@ jobs:
           import androidx.lifecycle.Lifecycle
           import androidx.lifecycle.LifecycleOwner
           import androidx.lifecycle.LifecycleRegistry
+          import androidx.lifecycle.ViewModelStore
+          import androidx.lifecycle.ViewModelStoreOwner
           import androidx.savedstate.SavedStateRegistry
           import androidx.savedstate.SavedStateRegistryController
           import androidx.savedstate.SavedStateRegistryOwner
 
           /**
            * WindowManager overlay views attached from a Service have no Activity host.
-           * Attach this owner via setViewTreeLifecycleOwner & setViewTreeSavedStateRegistryOwner
+           * Attach this owner via Lifecycle, ViewModelStore, and SavedState owners
            * before calling addView(composeView, params).
            */
-          class ComposeOverlayOwner : LifecycleOwner, SavedStateRegistryOwner {
+          class ComposeOverlayOwner : LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
 
               private val lifecycleRegistry = LifecycleRegistry(this)
+              private val store = ViewModelStore()
               private val savedStateController = SavedStateRegistryController.create(this)
 
               override val lifecycle: Lifecycle
                   get() = lifecycleRegistry
+
+              override val viewModelStore: ViewModelStore
+                  get() = store
 
               override val savedStateRegistry: SavedStateRegistry
                   get() = savedStateController.savedStateRegistry
@@ -701,6 +790,7 @@ jobs:
                   lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
                   lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
                   lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+                  store.clear()
               }
           }
           __MANGALENS_EOF__
@@ -728,10 +818,14 @@ jobs:
           import android.view.ViewConfiguration
           import android.view.WindowManager
           import android.view.animation.DecelerateInterpolator
+          import android.widget.Toast
+          import android.os.Handler
+          import android.os.Looper
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.ui.platform.ComposeView
           import androidx.core.app.NotificationCompat
           import androidx.lifecycle.setViewTreeLifecycleOwner
+          import androidx.lifecycle.setViewTreeViewModelStoreOwner
           import androidx.savedstate.setViewTreeSavedStateRegistryOwner
           import com.mangalens.app.MainActivity
           import com.mangalens.app.capture.ScreenCaptureManager
@@ -793,11 +887,30 @@ jobs:
                               readingDirection = ReadingDirection.valueOf(it)
                           }
 
-                          startForegroundCompat()
+                          try {
+                              startForegroundCompat()
+                          } catch (e: Exception) {
+                              Toast.makeText(
+                                  this,
+                                  "Foreground service blocked: ${e.javaClass.simpleName}",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                              stopSelf()
+                              return START_NOT_STICKY
+                          }
 
                           if (resultCode == Activity.RESULT_OK && resultData != null) {
-                              captureManager.start(resultCode, resultData) { stopSelf() }
-                              showFloatingBubble()
+                              try {
+                                  captureManager.start(resultCode, resultData) { stopSelf() }
+                                  showFloatingBubble()
+                              } catch (e: Exception) {
+                                  Toast.makeText(
+                                      this,
+                                      "Overlay error: ${e.javaClass.simpleName}: ${e.message}",
+                                      Toast.LENGTH_LONG
+                                  ).show()
+                                  stopSelf()
+                              }
                           } else {
                               stopSelf()
                           }
@@ -870,6 +983,7 @@ jobs:
                   val owner = ComposeOverlayOwner().apply { onCreate() }
                   val view = ComposeView(this).apply {
                       setViewTreeLifecycleOwner(owner)
+                      setViewTreeViewModelStoreOwner(owner)
                       setViewTreeSavedStateRegistryOwner(owner)
                       setContent {
                           MangaLensTheme {
@@ -966,15 +1080,40 @@ jobs:
                           val captured = captureManager.captureSingleFrame()
                           if (captured == null) {
                               bubbleView?.visibility = View.VISIBLE
+                              Toast.makeText(
+                                  this@FloatingOverlayService,
+                                  "Could not capture screen. Re-enable Screen Capture & select Entire screen.",
+                                  Toast.LENGTH_LONG
+                              ).show()
                               return@launch
                           }
 
                           // Store active frame & run on-device ML Kit detection
                           activeBitmap = captured
                           overlayBitmapState.value = captured
-                          overlayBubbles.value = bubbleDetector.detectBubbles(captured, readingDirection)
+                          val detected = try {
+                              bubbleDetector.detectBubbles(captured, readingDirection)
+                          } catch (_: Exception) {
+                              emptyList()
+                          }
+                          overlayBubbles.value = detected
+
+                          if (detected.isEmpty()) {
+                              Toast.makeText(
+                                  this@FloatingOverlayService,
+                                  "No dialogue text detected on this screen",
+                                  Toast.LENGTH_SHORT
+                              ).show()
+                          }
 
                           showOverlayViewer()
+                      } catch (e: Exception) {
+                          bubbleView?.visibility = View.VISIBLE
+                          Toast.makeText(
+                              this@FloatingOverlayService,
+                              "Capture error: ${e.javaClass.simpleName}",
+                              Toast.LENGTH_LONG
+                          ).show()
                       } finally {
                           isCapturing = false
                       }
@@ -996,6 +1135,7 @@ jobs:
                   val owner = ComposeOverlayOwner().apply { onCreate() }
                   val view = ComposeView(this).apply {
                       setViewTreeLifecycleOwner(owner)
+                      setViewTreeViewModelStoreOwner(owner)
                       setViewTreeSavedStateRegistryOwner(owner)
                       setContent {
                           val bmp = overlayBitmapState.value
@@ -1025,11 +1165,16 @@ jobs:
                   overlayOwner?.onDestroy()
                   overlayOwner = null
 
-                  // Clear Compose state before recycling so the UI never draws a recycled bitmap
+                  // Clear Compose state first and recycle bitmap on next frame to avoid recycled-draw crashes
+                  val toRecycle = activeBitmap
                   overlayBitmapState.value = null
                   overlayBubbles.value = emptyList()
-                  activeBitmap?.let { if (!it.isRecycled) it.recycle() }
                   activeBitmap = null
+                  if (toRecycle != null) {
+                      Handler(Looper.getMainLooper()).post {
+                          if (!toRecycle.isRecycled) toRecycle.recycle()
+                      }
+                  }
 
                   bubbleView?.visibility = View.VISIBLE
               }
@@ -1162,7 +1307,9 @@ jobs:
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.graphics.asImageBitmap
           import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
           import androidx.compose.ui.graphics.graphicsLayer
+          import androidx.compose.ui.graphics.nativeCanvas
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.layout.ContentScale
           import androidx.compose.ui.layout.onSizeChanged
@@ -1264,8 +1411,17 @@ jobs:
                           modifier = Modifier.fillMaxSize()
                       )
 
-                      // Crisp bubble bounding outlines (shown prominently while browsing unzoomed)
+                      // Crisp bubble bounding outlines + numbered reading-order badges
                       Canvas(modifier = Modifier.fillMaxSize()) {
+                          val badgePaint = android.graphics.Paint().apply {
+                              color = android.graphics.Color.parseColor("#09090B")
+                              textSize = 26f
+                              textAlign = android.graphics.Paint.Align.CENTER
+                              isAntiAlias = true
+                              typeface = android.graphics.Typeface.DEFAULT_BOLD
+                          }
+                          val textYOffset = -(badgePaint.descent() + badgePaint.ascent()) / 2f
+
                           bubbles.forEachIndexed { idx, bubble ->
                               val isSelected = idx == selectedIndex
                               val strokeColor = if (isSelected) Color(0xFFF59E0B) else Color(0x99F59E0B)
@@ -1282,6 +1438,18 @@ jobs:
                                   cornerRadius = CornerRadius(18f, 18f),
                                   style = Stroke(width = if (isSelected) 3f else 2.5f)
                               )
+                              if (selectedIndex < 0) {
+                                  val badgeCenter = Offset(bubble.bounds.left + 12f, bubble.bounds.top + 12f)
+                                  drawCircle(color = Color(0xFFF59E0B), radius = 19f, center = badgeCenter)
+                                  drawIntoCanvas { canvas ->
+                                      canvas.nativeCanvas.drawText(
+                                          "${idx + 1}",
+                                          badgeCenter.x,
+                                          badgeCenter.y + textYOffset,
+                                          badgePaint
+                                      )
+                                  }
+                              }
                           }
                       }
                   }
@@ -1334,7 +1502,7 @@ jobs:
                   ) {
                       Text(
                           text = if (activeBubble != null) {
-                              "Bubble ${selectedIndex + 1} / ${bubbles.size}"
+                              "Bubble ${selectedIndex + 1} / ${bubbles.size} · ${readingDirection.name}"
                           } else {
                               "${bubbles.size} bubbles · ${readingDirection.name}"
                           },
@@ -1546,9 +1714,9 @@ jobs:
 
                   Text(
                       text = if (overlayEnabled && captureEnabled) {
-                          "Ready — switch back to Chrome and tap the edge bubble."
+                          "Ready — switch to Chrome and tap the edge bubble."
                       } else {
-                          "Enable both toggles above to launch the floating reader button."
+                          "Enable both toggles above (choose "Entire screen" when prompted) to launch the floating button."
                       },
                       color = Color(0xFF71717A),
                       fontSize = 13.sp,
