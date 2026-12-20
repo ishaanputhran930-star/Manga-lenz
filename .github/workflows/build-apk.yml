@@ -1716,7 +1716,7 @@ jobs:
                       text = if (overlayEnabled && captureEnabled) {
                           "Ready — switch to Chrome and tap the edge bubble."
                       } else {
-                          "Enable both toggles above (choose \"Entire screen\" when prompted) to launch the floating button."
+                          "Enable both toggles above (choose 'Entire screen' when prompted) to launch the floating button."
                       },
                       color = Color(0xFF71717A),
                       fontSize = 13.sp,
